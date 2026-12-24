@@ -25,7 +25,7 @@ pub(crate) struct RouteUpdate {
     pub(crate) topology_version: Option<u64>,
 }
 
-const EASYTIER_VERSION: &str = "2.6.4-8428a89d-edge";
+const EASYTIER_VERSION: &str = "2.7.2-2d5d1c9-edge";
 const MAX_LEGACY_BITMAP_PEERS: usize = 8_192;
 const SAVED_ROUTE_VERSION_TTL_MS: u64 = 60_000;
 
@@ -476,6 +476,7 @@ impl RouteState {
             is_initiator: !req.is_initiator,
             session_id: server_session_id,
             error: None,
+            ..Default::default()
         };
 
         Ok(RouteSyncOutcome {

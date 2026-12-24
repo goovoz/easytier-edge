@@ -35,6 +35,8 @@ const NOISE_PATTERN: &str = "Noise_XX_25519_ChaChaPoly_SHA256";
 const NOISE_PROLOGUE: &[u8] = b"easytier-peerconn-noise";
 const EASYTIER_PROTOCOL_VERSION: u32 = 1;
 const SERVER_ENCRYPTION_ALGORITHM: &str = "aes-gcm";
+const ROOT_FEATURE: &str = "encrypted-root-v1";
+const ROOT_PATTERN: &str = "Noise_N_25519_ChaChaPoly_SHA256";
 const PACKET_NOISE_MSG1: u8 = 13;
 const PACKET_NOISE_MSG2: u8 = 14;
 const AEAD_TAG_SIZE: usize = 16;
@@ -68,6 +70,7 @@ struct StoredSession {
     rx_slots: [[EpochRxSlot; 2]; 2],
     sync_rx_grace: SyncRxGrace,
     decrypt_fail_count: u32,
+    protected: bool,
     client_algorithm: String,
     remote_public_key: Option<[u8; 32]>,
     last_touch_ms: u64,
@@ -226,6 +229,7 @@ pub struct SecurePeer {
     handshake: Option<HandshakeState>,
     proof_challenge: Option<Vec<u8>>,
     network_secret: Option<Vec<u8>>,
+    declared_client_key: Option<[u8; 32]>,
     root_key: Option<[u8; 32]>,
     session_key: Option<SessionKey>,
     session_attached: bool,
@@ -270,6 +274,7 @@ impl SecurePeer {
             handshake: None,
             proof_challenge: None,
             network_secret: None,
+            declared_client_key: None,
             root_key: None,
             session_key: None,
             session_attached: false,
@@ -318,12 +323,14 @@ impl SecurePeer {
             return Err(js_error("invalid network_name"));
         }
         validate_algorithm(&message.client_encryption_algorithm)?;
+        let declared_client_key = declared_client_key(&message)?;
 
         self.peer_id = Some(header.from_peer_id);
         self.network_name = Some(message.a_network_name.clone());
         self.client_algorithm = Some(message.client_encryption_algorithm.clone());
         self.a_session_generation = message.a_session_generation;
         self.a_conn_id = message.a_conn_id;
+        self.declared_client_key = declared_client_key;
         self.handshake = Some(handshake);
 
         serde_json::to_string(&Msg1Info {
@@ -352,7 +359,8 @@ impl SecurePeer {
             .as_mut()
             .ok_or_else(|| js_error("message 1 not received"))?;
 
-        let proof = secret_proof(network_secret.as_bytes(), handshake.get_handshake_hash())?;
+        let msg1_hash = handshake.get_handshake_hash().to_vec();
+        let proof = secret_proof(network_secret.as_bytes(), &msg1_hash)?;
         let session_key = SessionKey {
             network_name: network_name.clone(),
             peer_id,
@@ -363,24 +371,44 @@ impl SecurePeer {
             .client_algorithm
             .as_deref()
             .ok_or_else(|| js_error("message 1 has no encryption algorithm"))?;
+        let protected = self.declared_client_key.is_some();
         let session = upsert_session(
             &session_key,
             self.a_session_generation,
             client_algorithm,
+            protected,
         )?;
         let b_conn_id = random_uuid()?;
-        let message = PeerConnNoiseMsg2Pb {
-            b_network_name: network_name,
+        let mut message = PeerConnNoiseMsg2Pb {
+            b_network_name: network_name.clone(),
             role_hint: 1,
             action: session.action,
             b_session_generation: session.generation,
-            root_key_32: session.root_key_for_peer.map(|key| key.to_vec()),
+            root_key_32: None,
             initial_epoch: session.initial_epoch,
             b_conn_id: Some(b_conn_id.clone()),
             a_conn_id_echo: self.a_conn_id.clone(),
             secret_proof_32: Some(proof),
             server_encryption_algorithm: SERVER_ENCRYPTION_ALGORITHM.to_string(),
+            features: Vec::new(),
+            encrypted_root_key: None,
         };
+        if let Some(client_key) = self.declared_client_key {
+            message.features.push(ROOT_FEATURE.to_string());
+            if let Some(root_key) = session.root_key_for_peer {
+                message.encrypted_root_key = Some(encrypt_root_key(
+                    &msg1_hash,
+                    &network_name,
+                    peer_id,
+                    self.server_peer_id,
+                    &client_key,
+                    &message,
+                    &root_key,
+                )?);
+            }
+        } else {
+            message.root_key_32 = session.root_key_for_peer.map(|key| key.to_vec());
+        }
         let mut noise_message = vec![0_u8; 4096];
         let len = handshake
             .write_message(&message.encode_to_vec(), &mut noise_message)
@@ -454,6 +482,14 @@ impl SecurePeer {
         let remote_public_key: [u8; 32] = remote_public
             .try_into()
             .map_err(|_| js_error("client Noise static public key must be 32 bytes"))?;
+        if self
+            .declared_client_key
+            .is_some_and(|declared| declared != remote_public_key)
+        {
+            return Err(js_error(
+                "client static public key does not match the Noise static key",
+            ));
+        }
         let session_key = self
             .session_key
             .as_ref()
@@ -877,6 +913,80 @@ fn direction_index(sender: u32, receiver: u32) -> usize {
     usize::from(sender >= receiver)
 }
 
+fn declared_client_key(message: &PeerConnNoiseMsg1Pb) -> Result<Option<[u8; 32]>, JsValue> {
+    let encrypted = message
+        .features
+        .iter()
+        .any(|feature| feature == ROOT_FEATURE);
+    match (encrypted, message.client_static_pubkey.as_deref()) {
+        (false, None) => Ok(None),
+        (true, Some(key)) if message.a_conn_id.is_some() && key.len() == 32 => {
+            let mut key_bytes = [0_u8; 32];
+            key_bytes.copy_from_slice(key);
+            Ok(Some(key_bytes))
+        }
+        _ => Err(js_error("invalid client key declaration")),
+    }
+}
+
+fn uuid_bytes(uuid: &Uuid) -> [u8; 16] {
+    let mut bytes = [0_u8; 16];
+    bytes[0..4].copy_from_slice(&uuid.part1.to_be_bytes());
+    bytes[4..8].copy_from_slice(&uuid.part2.to_be_bytes());
+    bytes[8..12].copy_from_slice(&uuid.part3.to_be_bytes());
+    bytes[12..16].copy_from_slice(&uuid.part4.to_be_bytes());
+    bytes
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encrypt_root_key(
+    msg1_hash: &[u8],
+    network: &str,
+    client_id: u32,
+    server_id: u32,
+    client_key: &[u8; 32],
+    response: &PeerConnNoiseMsg2Pb,
+    root: &[u8; 32],
+) -> Result<Vec<u8>, JsValue> {
+    let a_conn_id = response
+        .a_conn_id_echo
+        .as_ref()
+        .ok_or_else(|| js_error("missing a_conn_id"))?;
+    let b_conn_id = response
+        .b_conn_id
+        .as_ref()
+        .ok_or_else(|| js_error("missing b_conn_id"))?;
+    let mut prologue = b"easytier-peerconn-root-v1/server-to-client".to_vec();
+    prologue.extend_from_slice(msg1_hash);
+    prologue.extend_from_slice(&(network.len() as u32).to_be_bytes());
+    prologue.extend_from_slice(network.as_bytes());
+    prologue.extend_from_slice(&client_id.to_be_bytes());
+    prologue.extend_from_slice(&server_id.to_be_bytes());
+    prologue.extend_from_slice(&uuid_bytes(a_conn_id));
+    prologue.extend_from_slice(&uuid_bytes(b_conn_id));
+    prologue.extend_from_slice(client_key);
+    prologue.extend_from_slice(&response.action.to_be_bytes());
+    prologue.extend_from_slice(&response.b_session_generation.to_be_bytes());
+    prologue.extend_from_slice(&response.initial_epoch.to_be_bytes());
+
+    let params: NoiseParams = ROOT_PATTERN.parse().map_err(display_error)?;
+    let mut sender = Builder::new(params)
+        .prologue(&prologue)
+        .map_err(display_error)?
+        .remote_public_key(client_key)
+        .map_err(display_error)?
+        .build_initiator()
+        .map_err(display_error)?;
+    let mut ciphertext = vec![0_u8; 80];
+    let len = sender
+        .write_message(root, &mut ciphertext)
+        .map_err(display_error)?;
+    if len != ciphertext.len() {
+        return Err(js_error("invalid sealed root length"));
+    }
+    Ok(ciphertext)
+}
+
 fn secret_proof(secret: &[u8], challenge: &[u8]) -> Result<Vec<u8>, JsValue> {
     let mut mac = <HmacSha256 as hmac::Mac>::new_from_slice(secret).map_err(display_error)?;
     mac.update(b"easytier secret proof");
@@ -888,6 +998,7 @@ fn upsert_session(
     key: &SessionKey,
     a_session_generation: Option<u32>,
     client_algorithm: &str,
+    protected: bool,
 ) -> Result<SessionSelection, JsValue> {
     let current_ms = now_ms();
     let (existing, session_count) = SESSION_STORE.with(|store| {
@@ -900,10 +1011,43 @@ fn upsert_session(
     });
 
     if let Some(mut session) = existing {
+        if session.protected && !protected {
+            return Err(js_error("peer session requires an upgraded handshake"));
+        }
         if session.client_algorithm != client_algorithm {
             return Err(js_error(
                 "reconnecting peer changed its secure-session encryption algorithm",
             ));
+        }
+        if session.protected != protected {
+            let generation = session.generation.wrapping_add(1).max(1);
+            let root_key = random_32()?;
+            let replacement = StoredSession {
+                root_key,
+                generation,
+                next_epoch: 0,
+                send_seq: [0, 0],
+                send_epoch_started_ms: current_ms,
+                send_packets_since_epoch: 0,
+                rx_slots: [[EpochRxSlot::default(); 2]; 2],
+                sync_rx_grace: SyncRxGrace::default(),
+                decrypt_fail_count: 0,
+                protected,
+                client_algorithm: client_algorithm.to_string(),
+                remote_public_key: session.remote_public_key,
+                last_touch_ms: current_ms,
+                attachments: 0,
+            };
+            SESSION_STORE.with(|store| {
+                store.borrow_mut().insert(key.clone(), replacement);
+            });
+            return Ok(SessionSelection {
+                action: PeerConnSessionActionPb::Create as i32,
+                generation,
+                root_key_for_peer: Some(root_key),
+                session_root_key: root_key,
+                initial_epoch: 0,
+            });
         }
         if a_session_generation == Some(session.generation) {
             session.last_touch_ms = current_ms;
@@ -968,6 +1112,7 @@ fn upsert_session(
         rx_slots: [[EpochRxSlot::default(); 2]; 2],
         sync_rx_grace: SyncRxGrace::default(),
         decrypt_fail_count: 0,
+        protected,
         client_algorithm: client_algorithm.to_string(),
         remote_public_key: None,
         last_touch_ms: current_ms,

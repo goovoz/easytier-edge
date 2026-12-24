@@ -6,6 +6,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         proto_dir.join("peer_rpc.proto"),
         proto_dir.join("common.proto"),
         proto_dir.join("error.proto"),
+        proto_dir.join("annotations.proto"),
     ];
 
     for proto in &proto_files {

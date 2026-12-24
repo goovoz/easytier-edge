@@ -1102,9 +1102,14 @@ fn upsert_session(
     }
 
     let root_key = random_32()?;
+    // If the client still has a session (for example after the Durable Object
+    // lost its in-memory state on restart), continue the generation sequence
+    // instead of reusing generation 1 with a new root key. This keeps session
+    // replacement monotonic for 2.7.x clients and avoids stale counter reuse.
+    let generation = a_session_generation.map_or(1, |previous| previous.wrapping_add(1).max(1));
     let session = StoredSession {
         root_key,
-        generation: 1,
+        generation,
         next_epoch: 0,
         send_seq: [0, 0],
         send_epoch_started_ms: current_ms,
@@ -1123,7 +1128,7 @@ fn upsert_session(
     });
     Ok(SessionSelection {
         action: PeerConnSessionActionPb::Create as i32,
-        generation: 1,
+        generation,
         root_key_for_peer: Some(root_key),
         session_root_key: root_key,
         initial_epoch: 0,

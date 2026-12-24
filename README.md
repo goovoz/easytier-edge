@@ -87,6 +87,7 @@ EASYTIER_HOSTNAME=edge
 | `LOCAL_PUBLIC_KEY` | Yes | Matching Base64-encoded 32-byte X25519 public key. |
 | `EASYTIER_HOSTNAME` | No | Advertised hostname; defaults to `edge`, maximum 255 UTF-8 bytes. |
 | `MAX_FRAME_BYTES` | No | Frame limit; defaults to 1 MiB, allowed range 1 KiB–16 MiB. |
+| `LOCATION_HINT` | No | Durable Object placement hint; this fork sets `apac` by default. Use `auto` (or leave unset) for Cloudflare's nearest placement, or one of `wnam`, `enam`, `sam`, `weur`, `eeur`, `apac`, `apac-ne`, `apac-se`, `oc`, `afr`, `me`. The hint only applies when that named object is first created; the object name includes the hint so changing it creates a fresh object in the newly requested region. |
 
 Set production credentials through Wrangler:
 
@@ -129,7 +130,7 @@ Only peers that complete `NetworkSecretConfirmed` authentication are admitted. L
 - Relay peer ID: `10000001`
 - Maximum simultaneous WebSocket connections per Durable Object: 2048
 - The Worker has no local TUN interface and opens no UDP hole-punch sockets; it relays the control RPC that lets clients punch paths directly between themselves.
-- Session and anti-replay state live in a non-hibernating Durable Object.
+- Session and anti-replay state live in a non-hibernating Durable Object. With `LOCATION_HINT=apac` the relay object is named `easytier-central-relay:apac` and biased to Asia-Pacific on first creation; changing the hint creates a new object (in-memory session/route state resets).
 - Protobuf schemas are synced from EasyTier 2.7.2 (`easytier-proto/proto`) and the secure handshake implements the `encrypted-root-v1` protected-session extension.
 
 ## License

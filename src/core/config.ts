@@ -18,6 +18,49 @@ export interface EasyTierEnv {
 	LOCAL_PUBLIC_KEY: string;
 	EASYTIER_HOSTNAME?: string;
 	MAX_FRAME_BYTES?: string;
+	LOCATION_HINT?: string;
+}
+
+export const DURABLE_OBJECT_LOCATION_HINTS = [
+	"wnam",
+	"enam",
+	"sam",
+	"weur",
+	"eeur",
+	"apac",
+	"apac-ne",
+	"apac-se",
+	"oc",
+	"afr",
+	"me",
+] as const;
+
+export type DurableObjectLocationHint = (typeof DURABLE_OBJECT_LOCATION_HINTS)[number];
+
+/**
+ * Reads the optional Durable Object placement hint.
+ *
+ * Missing/blank/"auto" leaves placement to Cloudflare. A concrete hint biases
+ * first creation toward the requested region; only first creation is affected.
+ */
+export function readLocationHint(env: EasyTierEnv): DurableObjectLocationHint | undefined {
+	const value = env.LOCATION_HINT?.trim().toLowerCase();
+	if (!value || value === "auto") return undefined;
+	if (!(DURABLE_OBJECT_LOCATION_HINTS as readonly string[]).includes(value)) {
+		throw new Error(
+			`LOCATION_HINT must be "auto" or one of: ${DURABLE_OBJECT_LOCATION_HINTS.join(", ")}`,
+		);
+	}
+	return value as DurableObjectLocationHint;
+}
+
+/**
+ * Includes the hint in the object name so changing LOCATION_HINT creates a new
+ * object in the requested region instead of reusing an existing object that
+ * Cloudflare will never relocate.
+ */
+export function durableObjectName(baseName: string, hint: DurableObjectLocationHint | undefined): string {
+	return hint === undefined ? baseName : `${baseName}:${hint}`;
 }
 
 const UTF8_ENCODER = new TextEncoder();

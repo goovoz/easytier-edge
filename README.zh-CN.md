@@ -87,6 +87,7 @@ EASYTIER_HOSTNAME=edge
 | `LOCAL_PUBLIC_KEY` | 是 | 与私钥匹配的 Base64 编码 32 字节 X25519 公钥。 |
 | `EASYTIER_HOSTNAME` | 否 | 对外发布的 hostname，默认 `edge`，最大 255 个 UTF-8 字节。 |
 | `MAX_FRAME_BYTES` | 否 | 单帧上限，默认 1 MiB，允许范围为 1 KiB–16 MiB。 |
+| `LOCATION_HINT` | 否 | Durable Object 地区配置，本 fork 默认 `apac`。设为 `auto`（或不设置）由 Cloudflare 就近放置；也可设为 `wnam`、`enam`、`sam`、`weur`、`eeur`、`apac`、`apac-ne`、`apac-se`、`oc`、`afr`、`me`。该提示只在带该名字的 DO 首次创建时生效；DO 名字包含 hint，修改它会创建位于新地区的新 DO。 |
 
 通过 Wrangler 写入生产凭据：
 
@@ -129,7 +130,7 @@ easytier-core \
 - 中继 peer ID：`10000001`
 - 每个 Durable Object 最多同时保持 2048 条 WebSocket 连接
 - Worker 不包含本地 TUN 接口，也不会创建 UDP 打洞 socket；它会中转控制 RPC，让客户端之间直接建立打洞链路。
-- 会话和防重放状态保存在非休眠 Durable Object 中。
+- 会话和防重放状态保存在非休眠 Durable Object 中。`LOCATION_HINT=apac` 时中继对象名为 `easytier-central-relay:apac`，首次创建会偏向亚太；修改 hint 会创建新对象（内存会话/路由状态清空）。
 - Protobuf schema 已同步到 EasyTier 2.7.2（`easytier-proto/proto`），secure 握手实现了 `encrypted-root-v1` 保护会话扩展。
 
 ## 许可证

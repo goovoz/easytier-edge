@@ -1,6 +1,12 @@
 import { SecurePeer } from "./wasm";
 import { SERVER_PEER_ID } from "./core/constants";
-import { type EasyTierEnv, readServerConfig } from "./core/config";
+import {
+	type DurableObjectLocationHint,
+	type EasyTierEnv,
+	durableObjectName,
+	readLocationHint,
+	readServerConfig,
+} from "./core/config";
 import { errorMessage } from "./runtime/errors";
 
 export { EasyTierServer } from "./server";
@@ -13,6 +19,7 @@ export default {
 		if (url.pathname === "/healthz" && request.method === "GET") {
 			try {
 				const config = readServerConfig(env);
+				const locationHint = readLocationHint(env);
 				const validator = new SecurePeer(
 					config.localPrivateKey,
 					config.localPublicKey,
@@ -20,7 +27,13 @@ export default {
 				);
 				validator.free();
 				return Response.json(
-					{ ok: true, secure_mode: true, networks: config.rooms.size },
+					{
+						ok: true,
+						secure_mode: true,
+						networks: config.rooms.size,
+						location_hint: locationHint ?? "auto",
+						durable_object: durableObjectName(DURABLE_OBJECT_NAME, locationHint),
+					},
 					{ headers: { "cache-control": "no-store" } },
 				);
 			} catch (error) {
@@ -41,8 +54,10 @@ export default {
 				headers: { Upgrade: "websocket" },
 			});
 		}
+		let locationHint: DurableObjectLocationHint | undefined;
 		try {
 			readServerConfig(env);
+			locationHint = readLocationHint(env);
 		} catch (error) {
 			console.error("EasyTier configuration is invalid", {
 				error: errorMessage(error),
@@ -50,6 +65,11 @@ export default {
 			return new Response("Server configuration is invalid", { status: 503 });
 		}
 
-		return env.EASYTIER_SERVER.getByName(DURABLE_OBJECT_NAME).fetch(request);
+		const objectName = durableObjectName(DURABLE_OBJECT_NAME, locationHint);
+		const stub =
+			locationHint === undefined
+				? env.EASYTIER_SERVER.getByName(objectName)
+				: env.EASYTIER_SERVER.getByName(objectName, { locationHint });
+		return stub.fetch(request);
 	},
 } satisfies ExportedHandler<EasyTierEnv>;

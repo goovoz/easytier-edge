@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { readServerConfig, type EasyTierEnv } from "../src/core/config";
+import { durableObjectName, readLocationHint, readServerConfig, type EasyTierEnv } from "../src/core/config";
 
 const key = Buffer.alloc(32, 7).toString("base64");
 
@@ -56,5 +56,42 @@ describe("readServerConfig", () => {
 
 	it("rejects malformed 32-byte X25519 key material", () => {
 		expect(() => readServerConfig(env({ LOCAL_PUBLIC_KEY: btoa("short") }))).toThrow(/32 bytes/);
+	});
+});
+
+describe("readLocationHint", () => {
+	it("falls back to automatic placement for unset, blank, or auto", () => {
+		expect(readLocationHint(env())).toBeUndefined();
+		expect(readLocationHint(env({ LOCATION_HINT: "   " }))).toBeUndefined();
+		expect(readLocationHint(env({ LOCATION_HINT: "auto" }))).toBeUndefined();
+	});
+
+	it("accepts supported region hints", () => {
+		for (const hint of [
+			"wnam",
+			"enam",
+			"sam",
+			"weur",
+			"eeur",
+			"apac",
+			"apac-ne",
+			"apac-se",
+			"oc",
+			"afr",
+			"me",
+		] as const) {
+			expect(readLocationHint(env({ LOCATION_HINT: hint }))).toBe(hint);
+		}
+	});
+
+	it("normalizes casing/whitespace and rejects unknown regions", () => {
+		expect(readLocationHint(env({ LOCATION_HINT: " APAC-NE " }))).toBe("apac-ne");
+		expect(() => readLocationHint(env({ LOCATION_HINT: "mars" }))).toThrow(/LOCATION_HINT/);
+	});
+
+	it("includes the hint in the Durable Object name so changes relocate", () => {
+		expect(durableObjectName("easytier-central-relay", undefined)).toBe("easytier-central-relay");
+		expect(durableObjectName("easytier-central-relay", "apac")).toBe("easytier-central-relay:apac");
+		expect(durableObjectName("easytier-central-relay", "apac-se")).toBe("easytier-central-relay:apac-se");
 	});
 });

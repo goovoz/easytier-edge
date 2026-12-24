@@ -250,46 +250,56 @@ impl WasmRpcCore {
             .map_err(|err| error(&format!("decode RpcPacket failed: {err}")))?;
         self.validate_envelope(&packet, network, authenticated_peer_id, false)?;
         let key = rpc_key(network, authenticated_peer_id, packet.transaction_id, false);
-        let deadline = self
+        let Some(deadline) = self
             .outstanding_routes
             .get(&key)
             .map(|route| route.deadline_ms)
-            .ok_or_else(|| error("RPC response does not match an outstanding transaction"))?;
+        else {
+            // Late, duplicate, or stale responses are normal on high-latency
+            // links. Ignore them so route maintenance can retry on its own
+            // schedule without tearing down a healthy WebSocket.
+            return Ok(false);
+        };
         if now_ms > deadline {
             self.outstanding_routes.remove(&key);
-            return Err(error("RPC response arrived after its transaction deadline"));
+            return Ok(false);
         }
 
         let packet = match self.merge_packet(network, authenticated_peer_id, packet, now_ms)? {
             MergedPacket::Pending => return Ok(false),
             MergedPacket::Complete(packet) => packet,
         };
-        self.validate_compression(&packet)?;
-        let descriptor = packet
-            .descriptor
-            .as_ref()
-            .ok_or_else(|| error("RPC response is missing its descriptor"))?;
+        if self.validate_compression(&packet).is_err() {
+            self.outstanding_routes.remove(&key);
+            return Ok(false);
+        }
+        let Some(descriptor) = packet.descriptor.as_ref() else {
+            self.outstanding_routes.remove(&key);
+            return Ok(false);
+        };
         if !is_service(descriptor, "OspfRouteRpc") || descriptor.method_index != 1 {
-            return Err(error(
-                "RPC response descriptor does not match the route request",
-            ));
+            self.outstanding_routes.remove(&key);
+            return Ok(false);
         }
-        let response = RpcResponse::decode(packet.body.as_slice())
-            .map_err(|err| error(&format!("decode RpcResponse failed: {err}")))?;
+        let Ok(response) = RpcResponse::decode(packet.body.as_slice()) else {
+            self.outstanding_routes.remove(&key);
+            return Ok(false);
+        };
         if response.error.is_some() {
-            return Err(error("peer rejected the route synchronization RPC"));
+            self.outstanding_routes.remove(&key);
+            return Ok(false);
         }
-        let sync = SyncRouteInfoResponse::decode(response.response.as_slice())
-            .map_err(|err| error(&format!("decode SyncRouteInfoResponse failed: {err}")))?;
-        if let Some(route_error) = sync.error {
-            return Err(error(&format!(
-                "peer returned route synchronization error {route_error}"
-            )));
+        let Ok(sync) = SyncRouteInfoResponse::decode(response.response.as_slice()) else {
+            self.outstanding_routes.remove(&key);
+            return Ok(false);
+        };
+        if sync.error.is_some() {
+            self.outstanding_routes.remove(&key);
+            return Ok(false);
         }
-        let outstanding = self
-            .outstanding_routes
-            .remove(&key)
-            .ok_or_else(|| error("route synchronization transaction disappeared"))?;
+        let Some(outstanding) = self.outstanding_routes.remove(&key) else {
+            return Ok(false);
+        };
         let we_are_initiator = self
             .peer_initiator
             .get(&(network.to_string(), authenticated_peer_id))
